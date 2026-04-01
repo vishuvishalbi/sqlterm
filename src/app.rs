@@ -1,0 +1,416 @@
+use crate::db::{DbCommand, DbMessage};
+use ratatui::layout::Rect;
+use tokio::sync::mpsc;
+use tui_textarea::TextArea;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ActivePane {
+    Explorer,
+    Editor,
+    Results,
+}
+
+impl ActivePane {
+    pub fn next(&self) -> ActivePane {
+        match self {
+            ActivePane::Explorer => ActivePane::Editor,
+            ActivePane::Editor => ActivePane::Results,
+            ActivePane::Results => ActivePane::Explorer,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StatusLine {
+    pub connection: String,
+    pub message: String,
+    pub timing_ms: Option<u64>,
+    pub row_count: Option<usize>,
+}
+
+pub struct App {
+    pub pane: ActivePane,
+    pub tables: Vec<String>,
+    pub selected_table: usize,
+    pub editor: TextArea<'static>,
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+    pub result_scroll: usize,
+    pub status: StatusLine,
+    pub executing: bool,
+    pub should_quit: bool,
+    pub db_tx: mpsc::Sender<DbCommand>,
+    pub db_rx: mpsc::Receiver<DbMessage>,
+    /// Bounding boxes of each pane, updated each render frame.
+    /// Used to map mouse events to the correct pane.
+    pub explorer_area: Rect,
+    pub editor_area: Rect,
+    pub results_area: Rect,
+}
+
+impl App {
+    pub fn new(
+        connection: String,
+        db_tx: mpsc::Sender<DbCommand>,
+        db_rx: mpsc::Receiver<DbMessage>,
+    ) -> Self {
+        App {
+            pane: ActivePane::Explorer,
+            tables: vec![],
+            selected_table: 0,
+            editor: TextArea::default(),
+            columns: vec![],
+            rows: vec![],
+            result_scroll: 0,
+            status: StatusLine {
+                connection,
+                message: "Connecting...".to_string(),
+                timing_ms: None,
+                row_count: None,
+            },
+            executing: false,
+            should_quit: false,
+            db_tx,
+            db_rx,
+            explorer_area: Rect::default(),
+            editor_area: Rect::default(),
+            results_area: Rect::default(),
+        }
+    }
+
+    pub fn handle_db_message(&mut self, msg: DbMessage) {
+        match msg {
+            DbMessage::SchemaLoaded(tables) => {
+                self.tables = tables.into_iter().map(|t| t.name).collect();
+                self.selected_table = 0;
+                self.status.message = "Ready".to_string();
+            }
+            DbMessage::QueryResult { columns, rows, elapsed_ms } => {
+                let count = rows.len();
+                self.columns = columns;
+                self.rows = rows;
+                self.result_scroll = 0;
+                self.executing = false;
+                self.status.timing_ms = Some(elapsed_ms);
+                self.status.row_count = Some(count);
+                self.status.message = "Ready".to_string();
+            }
+            DbMessage::QueryError(e) => {
+                self.executing = false;
+                self.status.message = format!("Error: {}", e);
+            }
+            DbMessage::SchemaError(e) => {
+                self.executing = false;
+                self.status.message = format!("Schema error: {}", e);
+            }
+        }
+    }
+
+    pub fn handle_key(&mut self, key: crossterm::event::KeyEvent) {
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        if key.code == KeyCode::Char('q') && key.modifiers == KeyModifiers::CONTROL {
+            self.should_quit = true;
+            return;
+        }
+
+        if key.code == KeyCode::Tab && key.modifiers == KeyModifiers::NONE {
+            self.pane = self.pane.next();
+            return;
+        }
+
+        let pane = self.pane.clone();
+        match pane {
+            ActivePane::Explorer => self.handle_key_explorer(key),
+            ActivePane::Editor => self.handle_key_editor(key),
+            ActivePane::Results => self.handle_key_results(key),
+        }
+    }
+
+    fn handle_key_explorer(&mut self, key: crossterm::event::KeyEvent) {
+        use crossterm::event::KeyCode;
+        match key.code {
+            KeyCode::Up => {
+                if self.selected_table > 0 {
+                    self.selected_table -= 1;
+                }
+            }
+            KeyCode::Down => {
+                if !self.tables.is_empty() && self.selected_table < self.tables.len() - 1 {
+                    self.selected_table += 1;
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(table) = self.tables.get(self.selected_table) {
+                    // Table name comes from load_schema (catalog query) — not user input, so safe to interpolate.
+                    let sql = format!("SELECT * FROM {} LIMIT 100", table);
+                    self.editor = tui_textarea::TextArea::from(vec![sql.clone()]);
+                    self.executing = true;
+                    self.status.message = "Executing...".to_string();
+                    let _ = self.db_tx.try_send(DbCommand::ExecuteQuery(sql));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_key_editor(&mut self, key: crossterm::event::KeyEvent) {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        if key.code == KeyCode::Enter && key.modifiers == KeyModifiers::CONTROL {
+            let sql = self.editor.lines().join("\n");
+            if !sql.trim().is_empty() {
+                self.executing = true;
+                self.status.message = "Executing...".to_string();
+                let _ = self.db_tx.try_send(DbCommand::ExecuteQuery(sql));
+            }
+        } else {
+            self.editor.input(key);
+        }
+    }
+
+    pub fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) {
+        use crossterm::event::{Event, MouseButton, MouseEventKind};
+
+        let col = mouse.column;
+        let row = mouse.row;
+
+        let in_explorer = Self::hit(col, row, self.explorer_area);
+        let in_editor   = Self::hit(col, row, self.editor_area);
+        let in_results  = Self::hit(col, row, self.results_area);
+
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if in_explorer {
+                    self.pane = ActivePane::Explorer;
+                    let area = self.explorer_area;
+                    // Border is 1 cell thick — content rows start at area.y + 1
+                    if row > area.y && row < area.y + area.height - 1 {
+                        let index = (row - area.y - 1) as usize;
+                        if index < self.tables.len() {
+                            self.selected_table = index;
+                            // Table name comes from load_schema (catalog query) — not user input.
+                            let sql = format!("SELECT * FROM {} LIMIT 100", self.tables[index]);
+                            self.editor = tui_textarea::TextArea::from(vec![sql.clone()]);
+                            self.executing = true;
+                            self.status.message = "Executing...".to_string();
+                            let _ = self.db_tx.try_send(DbCommand::ExecuteQuery(sql));
+                        }
+                    }
+                } else if in_editor {
+                    self.pane = ActivePane::Editor;
+                    self.editor.input(Event::Mouse(mouse));
+                } else if in_results {
+                    self.pane = ActivePane::Results;
+                }
+            }
+            MouseEventKind::ScrollUp => {
+                if in_explorer {
+                    if self.selected_table > 0 {
+                        self.selected_table -= 1;
+                    }
+                } else if in_editor {
+                    self.editor.input(Event::Mouse(mouse));
+                } else if in_results {
+                    if self.result_scroll > 0 {
+                        self.result_scroll -= 1;
+                    }
+                }
+            }
+            MouseEventKind::ScrollDown => {
+                if in_explorer {
+                    if !self.tables.is_empty() && self.selected_table < self.tables.len() - 1 {
+                        self.selected_table += 1;
+                    }
+                } else if in_editor {
+                    self.editor.input(Event::Mouse(mouse));
+                } else if in_results {
+                    if self.result_scroll + 1 < self.rows.len() {
+                        self.result_scroll += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn hit(col: u16, row: u16, area: ratatui::layout::Rect) -> bool {
+        col >= area.x && col < area.x + area.width
+            && row >= area.y && row < area.y + area.height
+    }
+
+    fn handle_key_results(&mut self, key: crossterm::event::KeyEvent) {
+        use crossterm::event::KeyCode;
+        match key.code {
+            KeyCode::Down => {
+                if self.result_scroll + 1 < self.rows.len() {
+                    self.result_scroll += 1;
+                }
+            }
+            KeyCode::Up => {
+                if self.result_scroll > 0 {
+                    self.result_scroll -= 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub async fn run(
+        &mut self,
+        terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
+    ) -> anyhow::Result<()> {
+        use crossterm::event::{self, Event};
+        use std::time::Duration;
+
+        self.db_tx.send(DbCommand::LoadSchema).await?;
+
+        loop {
+            terminal.draw(|f| crate::ui::render(f, self))?;
+
+            if event::poll(Duration::from_millis(50))? {
+                match event::read()? {
+                    Event::Key(key) => self.handle_key(key),
+                    Event::Mouse(mouse) => self.handle_mouse(mouse),
+                    _ => {}
+                }
+            }
+
+            while let Ok(msg) = self.db_rx.try_recv() {
+                self.handle_db_message(msg);
+            }
+
+            if self.should_quit {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::TableInfo;
+
+    fn make_app() -> App {
+        let (db_tx, _db_rx) = mpsc::channel(32);
+        let (_cmd_tx, db_rx) = mpsc::channel(32);
+        App::new("sqlite::memory:".to_string(), db_tx, db_rx)
+    }
+
+    #[test]
+    fn test_initial_pane_is_explorer() {
+        let app = make_app();
+        assert_eq!(app.pane, ActivePane::Explorer);
+    }
+
+    #[test]
+    fn test_pane_cycles() {
+        assert_eq!(ActivePane::Explorer.next(), ActivePane::Editor);
+        assert_eq!(ActivePane::Editor.next(), ActivePane::Results);
+        assert_eq!(ActivePane::Results.next(), ActivePane::Explorer);
+    }
+
+    #[test]
+    fn test_handle_schema_loaded() {
+        let mut app = make_app();
+        app.handle_db_message(DbMessage::SchemaLoaded(vec![
+            TableInfo { name: "users".to_string() },
+            TableInfo { name: "orders".to_string() },
+        ]));
+        assert_eq!(app.tables, vec!["users", "orders"]);
+        assert_eq!(app.status.message, "Ready");
+    }
+
+    #[test]
+    fn test_handle_query_result() {
+        let mut app = make_app();
+        app.handle_db_message(DbMessage::QueryResult {
+            columns: vec!["id".to_string(), "name".to_string()],
+            rows: vec![vec!["1".to_string(), "Alice".to_string()]],
+            elapsed_ms: 42,
+        });
+        assert_eq!(app.columns, vec!["id", "name"]);
+        assert_eq!(app.rows.len(), 1);
+        assert_eq!(app.status.timing_ms, Some(42));
+        assert_eq!(app.status.row_count, Some(1));
+        assert!(!app.executing);
+    }
+
+    #[test]
+    fn test_handle_query_error() {
+        let mut app = make_app();
+        app.executing = true;
+        app.handle_db_message(DbMessage::QueryError("syntax error".to_string()));
+        assert!(app.status.message.contains("syntax error"));
+        assert!(!app.executing);
+    }
+
+    #[test]
+    fn test_handle_schema_error() {
+        let mut app = make_app();
+        app.handle_db_message(DbMessage::SchemaError("conn refused".to_string()));
+        assert!(app.status.message.contains("conn refused"));
+        assert!(!app.executing);
+    }
+
+    #[test]
+    fn test_ctrl_q_quits() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, KeyEventKind, KeyEventState};
+        let mut app = make_app();
+        app.handle_key(KeyEvent {
+            code: KeyCode::Char('q'),
+            modifiers: KeyModifiers::CONTROL,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        });
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn test_tab_cycles_pane() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, KeyEventKind, KeyEventState};
+        let mut app = make_app();
+        assert_eq!(app.pane, ActivePane::Explorer);
+        app.handle_key(KeyEvent {
+            code: KeyCode::Tab,
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        });
+        assert_eq!(app.pane, ActivePane::Editor);
+        app.handle_key(KeyEvent {
+            code: KeyCode::Tab,
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        });
+        assert_eq!(app.pane, ActivePane::Results);
+        app.handle_key(KeyEvent {
+            code: KeyCode::Tab,
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        });
+        assert_eq!(app.pane, ActivePane::Explorer);
+    }
+
+    #[test]
+    fn test_explorer_enter_sends_query() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, KeyEventKind, KeyEventState};
+        let mut app = make_app();
+        app.tables = vec!["users".to_string()];
+        app.selected_table = 0;
+        app.handle_key(KeyEvent {
+            code: KeyCode::Enter,
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        });
+        assert!(app.executing);
+        assert_eq!(app.status.message, "Executing...");
+        // Editor should have been populated with the SELECT statement
+        let editor_text = app.editor.lines().join("\n");
+        assert!(editor_text.contains("users"), "editor should contain table name");
+    }
+}
