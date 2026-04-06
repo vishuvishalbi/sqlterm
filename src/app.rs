@@ -1,7 +1,8 @@
 use crate::db::{DbCommand, DbMessage};
 use ratatui::layout::Rect;
+use regex::Regex;
 use tokio::sync::mpsc;
-use tui_textarea::TextArea;
+use tui_textarea::{CursorMove, TextArea};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ActivePane {
@@ -18,6 +19,21 @@ impl ActivePane {
             ActivePane::Results => ActivePane::Explorer,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorMode {
+    Normal,
+    Insert,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VimPending {
+    None,
+    /// First `g` pressed; next `g` is `gg`.
+    G,
+    /// First `d` pressed; next `d` is `dd`.
+    D,
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +62,11 @@ pub struct App {
     pub explorer_area: Rect,
     pub editor_area: Rect,
     pub results_area: Rect,
+    /// When true, `explorer_regex_input` filters the table list (live regex).
+    pub explorer_filter_active: bool,
+    pub explorer_regex_input: String,
+    pub editor_mode: EditorMode,
+    pub vim_pending: VimPending,
 }
 
 impl App {
@@ -75,7 +96,51 @@ impl App {
             explorer_area: Rect::default(),
             editor_area: Rect::default(),
             results_area: Rect::default(),
+            explorer_filter_active: false,
+            explorer_regex_input: String::new(),
+            editor_mode: EditorMode::Normal,
+            vim_pending: VimPending::None,
         }
+    }
+
+    /// Indices into `self.tables` that match the current explorer filter.
+    pub fn explorer_visible_indices(&self) -> Vec<usize> {
+        if !self.explorer_filter_active || self.explorer_regex_input.is_empty() {
+            return (0..self.tables.len()).collect();
+        }
+        match Regex::new(&self.explorer_regex_input) {
+            Ok(re) => self
+                .tables
+                .iter()
+                .enumerate()
+                .filter(|(_, name)| re.is_match(name.as_str()))
+                .map(|(i, _)| i)
+                .collect(),
+            Err(_) => (0..self.tables.len()).collect(),
+        }
+    }
+
+    fn explorer_clamp_selection(&mut self) {
+        let vis = self.explorer_visible_indices();
+        if vis.is_empty() {
+            self.selected_table = 0;
+            return;
+        }
+        if self.selected_table >= vis.len() {
+            self.selected_table = vis.len() - 1;
+        }
+    }
+
+    fn explorer_selected_table_name(&self) -> Option<&str> {
+        let vis = self.explorer_visible_indices();
+        vis.get(self.selected_table)
+            .map(|&i| self.tables[i].as_str())
+    }
+
+    pub fn explorer_regex_invalid(&self) -> bool {
+        self.explorer_filter_active
+            && !self.explorer_regex_input.is_empty()
+            && Regex::new(&self.explorer_regex_input).is_err()
     }
 
     pub fn handle_db_message(&mut self, msg: DbMessage) {
@@ -83,6 +148,8 @@ impl App {
             DbMessage::SchemaLoaded(tables) => {
                 self.tables = tables.into_iter().map(|t| t.name).collect();
                 self.selected_table = 0;
+                self.explorer_filter_active = false;
+                self.explorer_regex_input.clear();
                 self.status.message = "Ready".to_string();
             }
             DbMessage::QueryResult { columns, rows, elapsed_ms } => {
@@ -115,6 +182,7 @@ impl App {
         }
 
         if key.code == KeyCode::Tab && key.modifiers == KeyModifiers::NONE {
+            self.vim_pending = VimPending::None;
             self.pane = self.pane.next();
             return;
         }
@@ -128,21 +196,69 @@ impl App {
     }
 
     fn handle_key_explorer(&mut self, key: crossterm::event::KeyEvent) {
-        use crossterm::event::KeyCode;
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        if self.explorer_filter_active {
+            match key.code {
+                KeyCode::Esc => {
+                    self.explorer_filter_active = false;
+                    self.explorer_regex_input.clear();
+                    self.explorer_clamp_selection();
+                }
+                KeyCode::Backspace => {
+                    self.explorer_regex_input.pop();
+                    self.explorer_clamp_selection();
+                }
+                KeyCode::Char(c) if key.modifiers == KeyModifiers::NONE
+                    || key.modifiers == KeyModifiers::SHIFT =>
+                {
+                    self.explorer_regex_input.push(c);
+                    self.explorer_clamp_selection();
+                }
+                KeyCode::Up => {
+                    if self.selected_table > 0 {
+                        self.selected_table -= 1;
+                    }
+                }
+                KeyCode::Down => {
+                    let n = self.explorer_visible_indices().len();
+                    if n > 0 && self.selected_table < n - 1 {
+                        self.selected_table += 1;
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(table) = self.explorer_selected_table_name() {
+                        let sql = format!("SELECT * FROM {} LIMIT 100", table);
+                        self.editor = tui_textarea::TextArea::from(vec![sql.clone()]);
+                        self.executing = true;
+                        self.status.message = "Executing...".to_string();
+                        let _ = self.db_tx.try_send(DbCommand::ExecuteQuery(sql));
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
         match key.code {
+            KeyCode::Char('/') if key.modifiers == KeyModifiers::NONE => {
+                self.explorer_filter_active = true;
+                self.explorer_regex_input.clear();
+                self.selected_table = 0;
+            }
             KeyCode::Up => {
                 if self.selected_table > 0 {
                     self.selected_table -= 1;
                 }
             }
             KeyCode::Down => {
-                if !self.tables.is_empty() && self.selected_table < self.tables.len() - 1 {
+                let n = self.explorer_visible_indices().len();
+                if n > 0 && self.selected_table < n - 1 {
                     self.selected_table += 1;
                 }
             }
             KeyCode::Enter => {
-                if let Some(table) = self.tables.get(self.selected_table) {
-                    // Table name comes from load_schema (catalog query) — not user input, so safe to interpolate.
+                if let Some(table) = self.explorer_selected_table_name() {
                     let sql = format!("SELECT * FROM {} LIMIT 100", table);
                     self.editor = tui_textarea::TextArea::from(vec![sql.clone()]);
                     self.executing = true;
@@ -156,6 +272,7 @@ impl App {
 
     fn handle_key_editor(&mut self, key: crossterm::event::KeyEvent) {
         use crossterm::event::{KeyCode, KeyModifiers};
+
         if key.code == KeyCode::Enter && key.modifiers == KeyModifiers::CONTROL {
             let sql = self.editor.lines().join("\n");
             if !sql.trim().is_empty() {
@@ -163,9 +280,160 @@ impl App {
                 self.status.message = "Executing...".to_string();
                 let _ = self.db_tx.try_send(DbCommand::ExecuteQuery(sql));
             }
-        } else {
-            self.editor.input(key);
+            return;
         }
+
+        match self.editor_mode {
+            EditorMode::Insert => {
+                if key.code == KeyCode::Esc && key.modifiers == KeyModifiers::NONE {
+                    self.editor_mode = EditorMode::Normal;
+                    self.vim_pending = VimPending::None;
+                    return;
+                }
+                self.editor.input(key);
+            }
+            EditorMode::Normal => self.handle_key_editor_normal(key),
+        }
+    }
+
+    fn handle_key_editor_normal(&mut self, key: crossterm::event::KeyEvent) {
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        let pending = self.vim_pending;
+
+        match key.code {
+            KeyCode::Esc => {
+                self.vim_pending = VimPending::None;
+            }
+            KeyCode::Char('i') if key.modifiers == KeyModifiers::NONE => {
+                self.vim_pending = VimPending::None;
+                self.editor_mode = EditorMode::Insert;
+            }
+            KeyCode::Char('I') if key.modifiers == KeyModifiers::NONE => {
+                self.vim_pending = VimPending::None;
+                self.editor.move_cursor(CursorMove::Head);
+                self.editor_mode = EditorMode::Insert;
+            }
+            KeyCode::Char('a') if key.modifiers == KeyModifiers::NONE => {
+                self.vim_pending = VimPending::None;
+                self.editor.move_cursor(CursorMove::Forward);
+                self.editor_mode = EditorMode::Insert;
+            }
+            KeyCode::Char('A') if key.modifiers == KeyModifiers::NONE => {
+                self.vim_pending = VimPending::None;
+                self.editor.move_cursor(CursorMove::End);
+                self.editor_mode = EditorMode::Insert;
+            }
+            KeyCode::Char('o') if key.modifiers == KeyModifiers::NONE => {
+                self.vim_pending = VimPending::None;
+                self.editor.move_cursor(CursorMove::End);
+                self.editor.insert_newline();
+                self.editor_mode = EditorMode::Insert;
+            }
+            KeyCode::Char('O') if key.modifiers == KeyModifiers::NONE => {
+                self.vim_pending = VimPending::None;
+                self.editor.move_cursor(CursorMove::Head);
+                self.editor.insert_newline();
+                self.editor.move_cursor(CursorMove::Up);
+                self.editor_mode = EditorMode::Insert;
+            }
+            KeyCode::Char('h') | KeyCode::Left if key.modifiers == KeyModifiers::NONE => {
+                self.vim_pending = VimPending::None;
+                self.editor.move_cursor(CursorMove::Back);
+            }
+            KeyCode::Char('l') | KeyCode::Right if key.modifiers == KeyModifiers::NONE => {
+                self.vim_pending = VimPending::None;
+                self.editor.move_cursor(CursorMove::Forward);
+            }
+            KeyCode::Char('j') | KeyCode::Down if key.modifiers == KeyModifiers::NONE => {
+                self.vim_pending = VimPending::None;
+                self.editor.move_cursor(CursorMove::Down);
+            }
+            KeyCode::Char('k') | KeyCode::Up if key.modifiers == KeyModifiers::NONE => {
+                self.vim_pending = VimPending::None;
+                self.editor.move_cursor(CursorMove::Up);
+            }
+            KeyCode::Char('0') if key.modifiers == KeyModifiers::NONE => {
+                self.vim_pending = VimPending::None;
+                self.editor.move_cursor(CursorMove::Head);
+            }
+            KeyCode::Home if key.modifiers == KeyModifiers::NONE => {
+                self.vim_pending = VimPending::None;
+                self.editor.move_cursor(CursorMove::Head);
+            }
+            KeyCode::End if key.modifiers == KeyModifiers::NONE => {
+                self.vim_pending = VimPending::None;
+                self.editor.move_cursor(CursorMove::End);
+            }
+            KeyCode::Char('w') if key.modifiers == KeyModifiers::NONE => {
+                self.vim_pending = VimPending::None;
+                self.editor.move_cursor(CursorMove::WordForward);
+            }
+            KeyCode::Char('b') if key.modifiers == KeyModifiers::NONE => {
+                self.vim_pending = VimPending::None;
+                self.editor.move_cursor(CursorMove::WordBack);
+            }
+            KeyCode::Char('e') if key.modifiers == KeyModifiers::NONE => {
+                self.vim_pending = VimPending::None;
+                self.editor.move_cursor(CursorMove::WordEnd);
+            }
+            KeyCode::Char('{') if key.modifiers == KeyModifiers::NONE => {
+                self.vim_pending = VimPending::None;
+                self.editor.move_cursor(CursorMove::ParagraphBack);
+            }
+            KeyCode::Char('}') if key.modifiers == KeyModifiers::NONE => {
+                self.vim_pending = VimPending::None;
+                self.editor.move_cursor(CursorMove::ParagraphForward);
+            }
+            KeyCode::Char('X') if key.modifiers == KeyModifiers::NONE => {
+                self.vim_pending = VimPending::None;
+                let _ = self.editor.delete_char();
+            }
+            KeyCode::Char('x') if key.modifiers == KeyModifiers::NONE => {
+                self.vim_pending = VimPending::None;
+                let _ = self.editor.delete_next_char();
+            }
+            KeyCode::Char('p') if key.modifiers == KeyModifiers::NONE => {
+                self.vim_pending = VimPending::None;
+                let _ = self.editor.paste();
+            }
+            KeyCode::Char('u') if key.modifiers == KeyModifiers::NONE => {
+                self.vim_pending = VimPending::None;
+                let _ = self.editor.undo();
+            }
+            KeyCode::Char('r') if key.modifiers == KeyModifiers::CONTROL => {
+                self.vim_pending = VimPending::None;
+                let _ = self.editor.redo();
+            }
+            KeyCode::Char('g') if key.modifiers == KeyModifiers::NONE => {
+                if pending == VimPending::G {
+                    self.editor.move_cursor(CursorMove::Top);
+                    self.vim_pending = VimPending::None;
+                } else {
+                    self.vim_pending = VimPending::G;
+                }
+            }
+            KeyCode::Char('G') if key.modifiers == KeyModifiers::NONE => {
+                self.vim_pending = VimPending::None;
+                self.editor.move_cursor(CursorMove::Bottom);
+            }
+            KeyCode::Char('d') if key.modifiers == KeyModifiers::NONE => {
+                if pending == VimPending::D {
+                    self.vim_delete_line();
+                    self.vim_pending = VimPending::None;
+                } else {
+                    self.vim_pending = VimPending::D;
+                }
+            }
+            _ => {
+                self.vim_pending = VimPending::None;
+            }
+        }
+    }
+
+    fn vim_delete_line(&mut self) {
+        self.editor.move_cursor(CursorMove::Head);
+        let _ = self.editor.delete_line_by_end();
     }
 
     pub fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) {
@@ -186,10 +454,11 @@ impl App {
                     // Border is 1 cell thick — content rows start at area.y + 1
                     if row > area.y && row < area.y + area.height - 1 {
                         let index = (row - area.y - 1) as usize;
-                        if index < self.tables.len() {
+                        let vis = self.explorer_visible_indices();
+                        if index < vis.len() {
                             self.selected_table = index;
-                            // Table name comes from load_schema (catalog query) — not user input.
-                            let sql = format!("SELECT * FROM {} LIMIT 100", self.tables[index]);
+                            let table = self.tables[vis[index]].as_str();
+                            let sql = format!("SELECT * FROM {} LIMIT 100", table);
                             self.editor = tui_textarea::TextArea::from(vec![sql.clone()]);
                             self.executing = true;
                             self.status.message = "Executing...".to_string();
@@ -198,6 +467,8 @@ impl App {
                     }
                 } else if in_editor {
                     self.pane = ActivePane::Editor;
+                    self.editor_mode = EditorMode::Insert;
+                    self.vim_pending = VimPending::None;
                     self.editor.input(Event::Mouse(mouse));
                 } else if in_results {
                     self.pane = ActivePane::Results;
@@ -218,7 +489,8 @@ impl App {
             }
             MouseEventKind::ScrollDown => {
                 if in_explorer {
-                    if !self.tables.is_empty() && self.selected_table < self.tables.len() - 1 {
+                    let n = self.explorer_visible_indices().len();
+                    if n > 0 && self.selected_table < n - 1 {
                         self.selected_table += 1;
                     }
                 } else if in_editor {
@@ -412,5 +684,49 @@ mod tests {
         // Editor should have been populated with the SELECT statement
         let editor_text = app.editor.lines().join("\n");
         assert!(editor_text.contains("users"), "editor should contain table name");
+    }
+
+    #[test]
+    fn test_explorer_slash_regex_filter_and_esc_clears() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, KeyEventKind, KeyEventState};
+        fn press(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+            KeyEvent {
+                code,
+                modifiers,
+                kind: KeyEventKind::Press,
+                state: KeyEventState::NONE,
+            }
+        }
+        let mut app = make_app();
+        app.tables = vec!["users".into(), "orders".into(), "user_logs".into()];
+        app.selected_table = 0;
+        app.handle_key(press(KeyCode::Char('/'), KeyModifiers::NONE));
+        assert!(app.explorer_filter_active);
+        for c in "user".chars() {
+            app.handle_key(press(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        let vis = app.explorer_visible_indices();
+        assert_eq!(vis.len(), 2);
+        assert!(vis.contains(&0));
+        assert!(vis.contains(&2));
+        app.handle_key(press(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.explorer_filter_active);
+        assert!(app.explorer_regex_input.is_empty());
+        assert_eq!(app.explorer_visible_indices().len(), 3);
+    }
+
+    #[test]
+    fn test_editor_esc_normal_mode() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, KeyEventKind, KeyEventState};
+        let mut app = make_app();
+        app.pane = ActivePane::Editor;
+        app.editor_mode = EditorMode::Insert;
+        app.handle_key(KeyEvent {
+            code: KeyCode::Esc,
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        });
+        assert_eq!(app.editor_mode, EditorMode::Normal);
     }
 }

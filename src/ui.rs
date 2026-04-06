@@ -1,4 +1,4 @@
-use crate::app::{ActivePane, App};
+use crate::app::{ActivePane, App, EditorMode};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -55,15 +55,21 @@ fn active_style(is_active: bool) -> Style {
 
 fn render_explorer(f: &mut Frame, area: Rect, app: &App) {
     let is_active = app.pane == ActivePane::Explorer;
+    let title = if app.explorer_filter_active {
+        let bad = if app.explorer_regex_invalid() { " (invalid regex)" } else { "" };
+        format!("Explorer  /{}/{}", app.explorer_regex_input, bad)
+    } else {
+        "Explorer  [/ filter]".to_string()
+    };
     let block = Block::default()
         .borders(Borders::ALL)
-        .title("Explorer")
+        .title(title)
         .border_style(active_style(is_active));
 
-    let items: Vec<ListItem> = app
-        .tables
+    let vis = app.explorer_visible_indices();
+    let items: Vec<ListItem> = vis
         .iter()
-        .map(|name| ListItem::new(name.as_str()))
+        .map(|&i| ListItem::new(app.tables[i].as_str()))
         .collect();
 
     let list = List::new(items)
@@ -72,7 +78,7 @@ fn render_explorer(f: &mut Frame, area: Rect, app: &App) {
         .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
 
     let mut state = ListState::default();
-    if !app.tables.is_empty() {
+    if !vis.is_empty() {
         state.select(Some(app.selected_table));
     }
 
@@ -81,9 +87,16 @@ fn render_explorer(f: &mut Frame, area: Rect, app: &App) {
 
 fn render_editor(f: &mut Frame, area: Rect, app: &App) {
     let is_active = app.pane == ActivePane::Editor;
+    let mode = match app.editor_mode {
+        EditorMode::Normal => "NORMAL",
+        EditorMode::Insert => "INSERT",
+    };
     let block = Block::default()
         .borders(Borders::ALL)
-        .title("Editor  [Ctrl+Enter to run]")
+        .title(format!(
+            "Editor  [{}]  hjkl move  i insert  Esc normal  Ctrl+Enter run",
+            mode
+        ))
         .border_style(active_style(is_active));
 
     let mut textarea = app.editor.clone();
@@ -95,6 +108,57 @@ fn render_editor(f: &mut Frame, area: Rect, app: &App) {
         textarea.set_cursor_style(Style::default());
     }
     f.render_widget(&textarea, area);
+}
+
+/// Pad or truncate to `w` Unicode scalar count (good enough for SQL cell text).
+fn pad_trunc(s: &str, w: usize) -> String {
+    let count = s.chars().count();
+    if count >= w {
+        s.chars().take(w).collect()
+    } else {
+        format!("{}{}", s, " ".repeat(w - count))
+    }
+}
+
+fn results_column_widths(app: &App, visible_row_count: usize) -> Vec<usize> {
+    let n = app.columns.len();
+    let mut w = vec![3usize; n];
+    for (c, name) in app.columns.iter().enumerate() {
+        w[c] = w[c].max(name.chars().count());
+    }
+    let end = (app.result_scroll + visible_row_count).min(app.rows.len());
+    for r in app.result_scroll..end {
+        if let Some(row) = app.rows.get(r) {
+            for c in 0..n {
+                if let Some(cell) = row.get(c) {
+                    w[c] = w[c].max(cell.chars().count());
+                }
+            }
+        }
+    }
+    w.into_iter().map(|x| x.clamp(1, 56)).collect()
+}
+
+fn row_with_gutters(values: &[String], col_widths: &[usize], sep_style: Style) -> Row<'static> {
+    let mut cells: Vec<Cell> = Vec::new();
+    for (i, (text, &cw)) in values.iter().zip(col_widths.iter()).enumerate() {
+        if i > 0 {
+            cells.push(Cell::from(Span::styled("│", sep_style)));
+        }
+        cells.push(Cell::from(pad_trunc(text, cw)));
+    }
+    Row::new(cells)
+}
+
+fn results_table_constraints(col_widths: &[usize]) -> Vec<Constraint> {
+    let mut c = Vec::new();
+    for (i, &cw) in col_widths.iter().enumerate() {
+        if i > 0 {
+            c.push(Constraint::Length(1));
+        }
+        c.push(Constraint::Length(cw as u16));
+    }
+    c
 }
 
 fn render_results(f: &mut Frame, area: Rect, app: &App) {
@@ -111,27 +175,32 @@ fn render_results(f: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
-    let header_cells: Vec<Cell> = app
-        .columns
-        .iter()
-        .map(|c| Cell::from(c.as_str()).style(Style::default().add_modifier(Modifier::BOLD)))
-        .collect();
-    let header = Row::new(header_cells).style(Style::default().fg(Color::Yellow));
+    let inner_h = area.height.saturating_sub(2) as usize;
+    let visible_row_count = inner_h.saturating_sub(2).max(1);
+    let col_widths = results_column_widths(app, visible_row_count);
+    let sep_style = Style::default().fg(Color::DarkGray);
+
+    let header_strings: Vec<String> = app.columns.clone();
+    let header = row_with_gutters(&header_strings, &col_widths, sep_style)
+        .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
+        .bottom_margin(1);
 
     let visible = &app.rows[app.result_scroll..];
     let data_rows: Vec<Row> = visible
         .iter()
-        .map(|row| Row::new(row.iter().map(|cell| Cell::from(cell.as_str()))))
+        .map(|row| {
+            let cells: Vec<String> = (0..app.columns.len())
+                .map(|c| row.get(c).cloned().unwrap_or_default())
+                .collect();
+            row_with_gutters(&cells, &col_widths, sep_style)
+        })
         .collect();
 
-    let widths: Vec<Constraint> = app
-        .columns
-        .iter()
-        .map(|_| Constraint::Min(12))
-        .collect();
+    let widths = results_table_constraints(&col_widths);
 
     let table = Table::new(data_rows, widths)
         .header(header)
+        .column_spacing(0)
         .block(block);
 
     let mut state = TableState::default();
@@ -157,7 +226,7 @@ fn render_status(f: &mut Frame, area: Rect, app: &App) {
         Span::raw(rows),
         Span::raw("  "),
         Span::styled(app.status.message.as_str(), Style::default().fg(Color::White)),
-        Span::raw("  Tab:focus  Ctrl+Enter:run  Ctrl+Q:quit"),
+        Span::raw("  Tab  /:filter  Esc:clear filter  Ctrl+Q:quit"),
     ]);
 
     let p = Paragraph::new(text).style(Style::default().bg(Color::DarkGray));
