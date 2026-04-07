@@ -3,7 +3,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Cell, List, ListItem, ListState, Paragraph, Row, Table, TableState},
+    widgets::{Block, Borders, Cell, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap},
     Frame,
 };
 
@@ -163,6 +163,21 @@ fn results_table_constraints(col_widths: &[usize]) -> Vec<Constraint> {
 
 fn render_results(f: &mut Frame, area: Rect, app: &App) {
     let is_active = app.pane == ActivePane::Results;
+
+    if let Some(err) = app.results_error.as_deref() {
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title("Results — Error (↑↓ scroll)")
+            .border_style(active_style(is_active));
+        let scroll_y = app.result_scroll.min(u16::MAX as usize) as u16;
+        let p = Paragraph::new(err)
+            .style(Style::default().fg(Color::Red))
+            .wrap(Wrap { trim: true })
+            .scroll((scroll_y, 0));
+        f.render_widget(p.block(block), area);
+        return;
+    }
+
     let block = Block::default()
         .borders(Borders::ALL)
         .title("Results")
@@ -225,7 +240,14 @@ fn render_status(f: &mut Frame, area: Rect, app: &App) {
         Span::raw(timing),
         Span::raw(rows),
         Span::raw("  "),
-        Span::styled(app.status.message.as_str(), Style::default().fg(Color::White)),
+        Span::styled(
+            app.status.message.as_str(),
+            if app.results_error.is_some() {
+                Style::default().fg(Color::Red)
+            } else {
+                Style::default().fg(Color::White)
+            },
+        ),
         Span::raw("  Tab  /:filter  Esc:clear filter  Ctrl+Q:quit"),
     ]);
 

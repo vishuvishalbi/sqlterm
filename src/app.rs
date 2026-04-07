@@ -1,6 +1,23 @@
 use crate::db::{DbCommand, DbMessage};
 use ratatui::layout::Rect;
 use regex::Regex;
+
+/// Wrapped line count for scroll bounds (char-based wrap, matches Results error view).
+pub(crate) fn wrapped_line_count(text: &str, width: usize) -> usize {
+    if width == 0 {
+        return text.lines().count().max(1);
+    }
+    let mut n = 0;
+    for line in text.lines() {
+        let len = line.chars().count();
+        n += if len == 0 {
+            1
+        } else {
+            (len + width - 1) / width
+        };
+    }
+    if n == 0 { 1 } else { n }
+}
 use tokio::sync::mpsc;
 use tui_textarea::{CursorMove, TextArea};
 
@@ -67,6 +84,8 @@ pub struct App {
     pub explorer_regex_input: String,
     pub editor_mode: EditorMode,
     pub vim_pending: VimPending,
+    /// Full query/schema error text; shown in Results pane (scroll with ↑↓). Cleared on success.
+    pub results_error: Option<String>,
 }
 
 impl App {
@@ -100,6 +119,30 @@ impl App {
             explorer_regex_input: String::new(),
             editor_mode: EditorMode::Normal,
             vim_pending: VimPending::None,
+            results_error: None,
+        }
+    }
+
+    fn begin_query_execution(&mut self) {
+        self.executing = true;
+        self.results_error = None;
+        self.status.message = "Executing...".to_string();
+    }
+
+    /// Max `result_scroll` for the current Results content (table rows or wrapped error text).
+    fn results_max_scroll(&self) -> usize {
+        if let Some(ref err) = self.results_error {
+            let w = self.results_area.width.saturating_sub(2) as usize;
+            let h = self.results_area.height.saturating_sub(2) as usize;
+            if w == 0 || h == 0 {
+                return 0;
+            }
+            let total = wrapped_line_count(err, w.max(1));
+            total.saturating_sub(h.max(1)).max(0)
+        } else if self.rows.is_empty() {
+            0
+        } else {
+            self.rows.len().saturating_sub(1).max(0)
         }
     }
 
@@ -150,6 +193,7 @@ impl App {
                 self.selected_table = 0;
                 self.explorer_filter_active = false;
                 self.explorer_regex_input.clear();
+                self.results_error = None;
                 self.status.message = "Ready".to_string();
             }
             DbMessage::QueryResult { columns, rows, elapsed_ms } => {
@@ -158,17 +202,30 @@ impl App {
                 self.rows = rows;
                 self.result_scroll = 0;
                 self.executing = false;
+                self.results_error = None;
                 self.status.timing_ms = Some(elapsed_ms);
                 self.status.row_count = Some(count);
                 self.status.message = "Ready".to_string();
             }
             DbMessage::QueryError(e) => {
                 self.executing = false;
-                self.status.message = format!("Error: {}", e);
+                self.columns.clear();
+                self.rows.clear();
+                self.result_scroll = 0;
+                self.results_error = Some(e);
+                self.status.timing_ms = None;
+                self.status.row_count = None;
+                self.status.message = "Query failed — full message in Results (↑↓)".to_string();
             }
             DbMessage::SchemaError(e) => {
                 self.executing = false;
-                self.status.message = format!("Schema error: {}", e);
+                self.columns.clear();
+                self.rows.clear();
+                self.result_scroll = 0;
+                self.results_error = Some(e);
+                self.status.timing_ms = None;
+                self.status.row_count = None;
+                self.status.message = "Schema error — full message in Results (↑↓)".to_string();
             }
         }
     }
@@ -230,8 +287,7 @@ impl App {
                     if let Some(table) = self.explorer_selected_table_name() {
                         let sql = format!("SELECT * FROM {} LIMIT 100", table);
                         self.editor = tui_textarea::TextArea::from(vec![sql.clone()]);
-                        self.executing = true;
-                        self.status.message = "Executing...".to_string();
+                        self.begin_query_execution();
                         let _ = self.db_tx.try_send(DbCommand::ExecuteQuery(sql));
                     }
                 }
@@ -261,8 +317,7 @@ impl App {
                 if let Some(table) = self.explorer_selected_table_name() {
                     let sql = format!("SELECT * FROM {} LIMIT 100", table);
                     self.editor = tui_textarea::TextArea::from(vec![sql.clone()]);
-                    self.executing = true;
-                    self.status.message = "Executing...".to_string();
+                    self.begin_query_execution();
                     let _ = self.db_tx.try_send(DbCommand::ExecuteQuery(sql));
                 }
             }
@@ -276,8 +331,7 @@ impl App {
         if key.code == KeyCode::Enter && key.modifiers == KeyModifiers::CONTROL {
             let sql = self.editor.lines().join("\n");
             if !sql.trim().is_empty() {
-                self.executing = true;
-                self.status.message = "Executing...".to_string();
+                self.begin_query_execution();
                 let _ = self.db_tx.try_send(DbCommand::ExecuteQuery(sql));
             }
             return;
@@ -460,8 +514,7 @@ impl App {
                             let table = self.tables[vis[index]].as_str();
                             let sql = format!("SELECT * FROM {} LIMIT 100", table);
                             self.editor = tui_textarea::TextArea::from(vec![sql.clone()]);
-                            self.executing = true;
-                            self.status.message = "Executing...".to_string();
+                            self.begin_query_execution();
                             let _ = self.db_tx.try_send(DbCommand::ExecuteQuery(sql));
                         }
                     }
@@ -496,7 +549,7 @@ impl App {
                 } else if in_editor {
                     self.editor.input(Event::Mouse(mouse));
                 } else if in_results {
-                    if self.result_scroll + 1 < self.rows.len() {
+                    if self.result_scroll < self.results_max_scroll() {
                         self.result_scroll += 1;
                     }
                 }
@@ -514,7 +567,7 @@ impl App {
         use crossterm::event::KeyCode;
         match key.code {
             KeyCode::Down => {
-                if self.result_scroll + 1 < self.rows.len() {
+                if self.result_scroll < self.results_max_scroll() {
                     self.result_scroll += 1;
                 }
             }
@@ -613,8 +666,12 @@ mod tests {
     fn test_handle_query_error() {
         let mut app = make_app();
         app.executing = true;
+        app.columns = vec!["a".into()];
+        app.rows = vec![vec!["1".into()]];
         app.handle_db_message(DbMessage::QueryError("syntax error".to_string()));
-        assert!(app.status.message.contains("syntax error"));
+        assert!(app.status.message.contains("Query failed"));
+        assert_eq!(app.results_error.as_deref(), Some("syntax error"));
+        assert!(app.columns.is_empty() && app.rows.is_empty());
         assert!(!app.executing);
     }
 
@@ -622,8 +679,17 @@ mod tests {
     fn test_handle_schema_error() {
         let mut app = make_app();
         app.handle_db_message(DbMessage::SchemaError("conn refused".to_string()));
-        assert!(app.status.message.contains("conn refused"));
+        assert!(app.status.message.contains("Schema error"));
+        assert_eq!(app.results_error.as_deref(), Some("conn refused"));
         assert!(!app.executing);
+    }
+
+    #[test]
+    fn test_wrapped_line_count() {
+        assert_eq!(super::wrapped_line_count("", 10), 1);
+        assert_eq!(super::wrapped_line_count("hello", 10), 1);
+        assert_eq!(super::wrapped_line_count("abcdefghij", 5), 2);
+        assert_eq!(super::wrapped_line_count("a\nb", 5), 2);
     }
 
     #[test]

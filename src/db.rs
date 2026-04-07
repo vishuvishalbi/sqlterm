@@ -162,7 +162,8 @@ pub fn spawn_db_task(
                     let result = load_schema(&pool, db_type).await;
                     let msg = match result {
                         Ok(tables) => DbMessage::SchemaLoaded(tables),
-                        Err(e) => DbMessage::SchemaError(e.to_string()),
+                        // `{:#}` prints the full error chain (SQLx + DB + context).
+                        Err(e) => DbMessage::SchemaError(format!("{:#}", e)),
                     };
                     let _ = msg_tx.send(msg).await;
                 }
@@ -174,7 +175,7 @@ pub fn spawn_db_task(
                             rows: out.rows,
                             elapsed_ms: out.elapsed_ms,
                         },
-                        Err(e) => DbMessage::QueryError(e.to_string()),
+                        Err(e) => DbMessage::QueryError(format!("{:#}", e)),
                     };
                     let _ = msg_tx.send(msg).await;
                 }
