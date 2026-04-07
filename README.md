@@ -45,11 +45,56 @@ cargo install --path .
 
 ## Usage
 
+### MySQL (recommended): `-h` / `-u` / `-p` / `-d`
+
+Flag mode always uses **MySQL**. The password is assembled inside the program (URL-encoded), so the shell does not interpret characters like `!` or `$`.
+
 ```bash
-sqlterm <connection-url>
+sqlterm -h HOST -d DATABASE [-u USER] [-p PASSWORD]
 ```
 
-### Connection URLs
+| Flag | Long | Meaning |
+|------|------|---------|
+| `-h` | `--host` | Hostname or `host:port` (e.g. `db.internal:3307`, or `'[::1]:3306'` for IPv6+port) |
+| `-u` | `--user` | User (default: `root`) |
+| `-p` | `--password` | Password (optional value; see below) |
+| `-d` | `--database` | Database name |
+
+**Note:** `-h` is **host**, not help. Use **`--help`** for usage.
+
+**Passwords and special characters**
+
+Shells (especially bash with history expansion) treat `!` in double-quoted strings and unquoted arguments. Prefer one of:
+
+1. **Prompt (nothing after `-p`)** — password is read from stdin, not the shell:
+
+   ```bash
+   sqlterm -h localhost -d myapp -u myuser -p
+   # Password:
+   ```
+
+2. **Environment variable** (no `!` on the command line):
+
+   ```bash
+   export SQLTERM_PASSWORD='my!secret'
+   sqlterm -h localhost -d myapp -u myuser
+   ```
+
+3. **Password file** (first line only):
+
+   ```bash
+   sqlterm -h localhost -d myapp --password-file ~/.config/sqlterm/db.pass
+   ```
+
+4. **Single-quoted** password on the command line:
+
+   ```bash
+   sqlterm -h localhost -d myapp -p 'my!secret'
+   ```
+
+### Connection URLs (PostgreSQL / SQLite / optional MySQL)
+
+You can still pass a single URL instead of flags. Do not mix a URL with `-h`/`-d`.
 
 | Database   | URL format |
 |------------|------------|
@@ -58,17 +103,23 @@ sqlterm <connection-url>
 | PostgreSQL | `postgres://user:password@host/dbname` |
 | MySQL      | `mysql://user:password@host/dbname` |
 
-### Examples
+```bash
+sqlterm sqlite:///tmp/mydb.db
+sqlterm postgres://alice:secret@localhost/myapp
+sqlterm mysql://root:password@localhost/myapp
+```
+
+## Examples
 
 ```bash
-# SQLite
-sqlterm sqlite:///tmp/mydb.db
+# MySQL with flags (default user root, empty password)
+sqlterm -h 127.0.0.1 -d myapp
 
-# PostgreSQL
-sqlterm postgres://alice:secret@localhost/myapp
+# MySQL with user and stdin password
+sqlterm -h db.example.com -d prod -u app -p
 
-# MySQL
-sqlterm mysql://root:password@localhost/myapp
+# Help (not -h)
+sqlterm --help
 ```
 
 ## Keyboard Shortcuts
