@@ -12,8 +12,9 @@ ratatui = "0.29"
 crossterm = "0.28"
 tui-textarea = { version = "0.7", features = ["crossterm"] }
 tokio = { version = "1", features = ["full"] }
-sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "sqlite", "mysql", "any"] }
+sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "sqlite", "mysql", "any", "chrono"] }
 anyhow = "1.0"
+arboard = "3"
 regex = "1"
 clap = { version = "4", features = ["derive"] }
 url = "2"

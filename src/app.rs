@@ -1,5 +1,6 @@
-use crate::db::{DbCommand, DbMessage};
+use crate::db::{mysql_quote_ident, DbCommand, DbMessage};
 use ratatui::layout::Rect;
+use ratatui::widgets::ListState;
 use regex::Regex;
 
 /// Wrapped line count for scroll bounds (char-based wrap, matches Results error view).
@@ -64,6 +65,14 @@ pub struct StatusLine {
 pub struct App {
     pub pane: ActivePane,
     pub tables: Vec<String>,
+    /// MySQL database names (for `[` picker); empty for SQLite/Postgres.
+    pub databases: Vec<String>,
+    /// When true, explorer lists `databases` instead of `tables` (MySQL).
+    pub explorer_db_picker: bool,
+    /// After first `DatabasesLoaded`, open DB picker if multi-DB and no schema in URL.
+    mysql_auto_open_db_picker: bool,
+    /// MySQL schema for `` `sch`.`tbl` `` in explorer-generated SELECTs.
+    pub mysql_explorer_schema: Option<String>,
     pub selected_table: usize,
     pub editor: TextArea<'static>,
     pub columns: Vec<String>,
@@ -84,19 +93,28 @@ pub struct App {
     pub explorer_regex_input: String,
     pub editor_mode: EditorMode,
     pub vim_pending: VimPending,
+    /// Vim-style motion repeat (e.g. `11h`); 0 means no prefix (use 1).
+    pub vim_count_prefix: u32,
     /// Full query/schema error text; shown in Results pane (scroll with ↑↓). Cleared on success.
     pub results_error: Option<String>,
+    /// Ratatui list scroll/selection state (must persist across frames).
+    pub explorer_list_state: ListState,
 }
 
 impl App {
     pub fn new(
         connection: String,
+        mysql_auto_open_db_picker: bool,
         db_tx: mpsc::Sender<DbCommand>,
         db_rx: mpsc::Receiver<DbMessage>,
     ) -> Self {
         App {
             pane: ActivePane::Explorer,
             tables: vec![],
+            databases: vec![],
+            explorer_db_picker: false,
+            mysql_auto_open_db_picker,
+            mysql_explorer_schema: None,
             selected_table: 0,
             editor: TextArea::default(),
             columns: vec![],
@@ -119,7 +137,66 @@ impl App {
             explorer_regex_input: String::new(),
             editor_mode: EditorMode::Normal,
             vim_pending: VimPending::None,
+            vim_count_prefix: 0,
             results_error: None,
+            explorer_list_state: ListState::default(),
+        }
+    }
+
+    fn vim_take_motion_count(&mut self) -> usize {
+        let n = if self.vim_count_prefix == 0 {
+            1
+        } else {
+            self.vim_count_prefix as usize
+        };
+        self.vim_count_prefix = 0;
+        n
+    }
+
+    fn vim_goto_first_nonblank(&mut self) {
+        self.vim_pending = VimPending::None;
+        let (r, _) = self.editor.cursor();
+        let line = self.editor.lines().get(r).map(|s| s.as_str()).unwrap_or("");
+        let col = line.chars().take_while(|c| c.is_whitespace()).count();
+        let cc = col.min(u16::MAX as usize) as u16;
+        self.editor.move_cursor(CursorMove::Jump(r as u16, cc));
+    }
+
+    fn editor_click_set_cursor(&mut self, col: u16, row: u16) {
+        use ratatui::widgets::{Block, Borders};
+        let inner = Block::default().borders(Borders::ALL).inner(self.editor_area);
+        if !Self::hit(col, row, inner) {
+            return;
+        }
+        let rel_y = (row.saturating_sub(inner.y)) as usize;
+        let rel_x = (col.saturating_sub(inner.x)) as usize;
+        let lines = self.editor.lines();
+        if lines.is_empty() {
+            return;
+        }
+        let inner_h = inner.height.max(1) as usize;
+        let (cur_r, _) = self.editor.cursor();
+        let guessed_top = cur_r.saturating_sub(inner_h / 2);
+        let line = guessed_top.saturating_add(rel_y).min(lines.len().saturating_sub(1));
+        let line_str = lines.get(line).map(|s| s.as_str()).unwrap_or("");
+        let col_idx = rel_x.min(line_str.chars().count());
+        self.editor
+            .move_cursor(CursorMove::Jump(line as u16, col_idx as u16));
+    }
+
+    fn copy_results_error_to_clipboard(&mut self) {
+        let Some(text) = self.results_error.clone() else {
+            return;
+        };
+        match arboard::Clipboard::new() {
+            Ok(mut cb) => {
+                if cb.set_text(text).is_ok() {
+                    self.status.message = "Error copied to clipboard".to_string();
+                } else {
+                    self.status.message = "Clipboard copy failed".to_string();
+                }
+            }
+            Err(_) => self.status.message = "Clipboard unavailable".to_string(),
         }
     }
 
@@ -146,20 +223,37 @@ impl App {
         }
     }
 
-    /// Indices into `self.tables` that match the current explorer filter.
+    fn explorer_active_len(&self) -> usize {
+        if self.explorer_db_picker {
+            self.databases.len()
+        } else {
+            self.tables.len()
+        }
+    }
+
+    pub(crate) fn explorer_item_name(&self, i: usize) -> Option<&str> {
+        if self.explorer_db_picker {
+            self.databases.get(i).map(|s| s.as_str())
+        } else {
+            self.tables.get(i).map(|s| s.as_str())
+        }
+    }
+
+    /// Indices into the active explorer list (`databases` or `tables`) matching the filter.
     pub fn explorer_visible_indices(&self) -> Vec<usize> {
+        let n = self.explorer_active_len();
         if !self.explorer_filter_active || self.explorer_regex_input.is_empty() {
-            return (0..self.tables.len()).collect();
+            return (0..n).collect();
         }
         match Regex::new(&self.explorer_regex_input) {
-            Ok(re) => self
-                .tables
-                .iter()
-                .enumerate()
-                .filter(|(_, name)| re.is_match(name.as_str()))
-                .map(|(i, _)| i)
+            Ok(re) => (0..n)
+                .filter(|&i| {
+                    self.explorer_item_name(i)
+                        .map(|name| re.is_match(name))
+                        .unwrap_or(false)
+                })
                 .collect(),
-            Err(_) => (0..self.tables.len()).collect(),
+            Err(_) => (0..n).collect(),
         }
     }
 
@@ -174,10 +268,36 @@ impl App {
         }
     }
 
-    fn explorer_selected_table_name(&self) -> Option<&str> {
+    fn explorer_selected_name(&self) -> Option<&str> {
         let vis = self.explorer_visible_indices();
         vis.get(self.selected_table)
-            .map(|&i| self.tables[i].as_str())
+            .and_then(|&i| self.explorer_item_name(i))
+    }
+
+    fn explorer_run_generated_select(&mut self, table: &str) {
+        if self.explorer_db_picker {
+            return;
+        }
+        let sql = if let Some(ref sch) = self.mysql_explorer_schema {
+            let a = mysql_quote_ident(sch);
+            let b = mysql_quote_ident(table);
+            format!("SELECT * FROM {a}.{b} LIMIT 100")
+        } else {
+            format!("SELECT * FROM {table} LIMIT 100")
+        };
+        self.editor = tui_textarea::TextArea::from(vec![sql.clone()]);
+        self.begin_query_execution();
+        let _ = self.db_tx.try_send(DbCommand::ExecuteQuery(sql));
+    }
+
+    fn explorer_activate_mysql_database(&mut self, name: &str) {
+        self.explorer_db_picker = false;
+        self.explorer_filter_active = false;
+        self.explorer_regex_input.clear();
+        self.selected_table = 0;
+        let _ = self
+            .db_tx
+            .try_send(DbCommand::SelectMysqlDatabase(name.to_string()));
     }
 
     pub fn explorer_regex_invalid(&self) -> bool {
@@ -188,8 +308,20 @@ impl App {
 
     pub fn handle_db_message(&mut self, msg: DbMessage) {
         match msg {
-            DbMessage::SchemaLoaded(tables) => {
+            DbMessage::DatabasesLoaded(names) => {
+                self.databases = names;
+                if self.mysql_auto_open_db_picker && self.databases.len() > 1 {
+                    self.explorer_db_picker = true;
+                    self.selected_table = 0;
+                    self.mysql_auto_open_db_picker = false;
+                }
+            }
+            DbMessage::SchemaLoaded {
+                tables,
+                mysql_schema,
+            } => {
                 self.tables = tables.into_iter().map(|t| t.name).collect();
+                self.mysql_explorer_schema = mysql_schema;
                 self.selected_table = 0;
                 self.explorer_filter_active = false;
                 self.explorer_regex_input.clear();
@@ -240,6 +372,7 @@ impl App {
 
         if key.code == KeyCode::Tab && key.modifiers == KeyModifiers::NONE {
             self.vim_pending = VimPending::None;
+            self.vim_count_prefix = 0;
             self.pane = self.pane.next();
             return;
         }
@@ -284,11 +417,12 @@ impl App {
                     }
                 }
                 KeyCode::Enter => {
-                    if let Some(table) = self.explorer_selected_table_name() {
-                        let sql = format!("SELECT * FROM {} LIMIT 100", table);
-                        self.editor = tui_textarea::TextArea::from(vec![sql.clone()]);
-                        self.begin_query_execution();
-                        let _ = self.db_tx.try_send(DbCommand::ExecuteQuery(sql));
+                    if let Some(name) = self.explorer_selected_name().map(|s| s.to_string()) {
+                        if self.explorer_db_picker {
+                            self.explorer_activate_mysql_database(&name);
+                        } else {
+                            self.explorer_run_generated_select(&name);
+                        }
                     }
                 }
                 _ => {}
@@ -297,6 +431,15 @@ impl App {
         }
 
         match key.code {
+            KeyCode::Char('[') if key.modifiers == KeyModifiers::NONE => {
+                if !self.databases.is_empty() {
+                    self.explorer_db_picker = !self.explorer_db_picker;
+                    self.explorer_filter_active = false;
+                    self.explorer_regex_input.clear();
+                    self.selected_table = 0;
+                    self.explorer_clamp_selection();
+                }
+            }
             KeyCode::Char('/') if key.modifiers == KeyModifiers::NONE => {
                 self.explorer_filter_active = true;
                 self.explorer_regex_input.clear();
@@ -314,11 +457,12 @@ impl App {
                 }
             }
             KeyCode::Enter => {
-                if let Some(table) = self.explorer_selected_table_name() {
-                    let sql = format!("SELECT * FROM {} LIMIT 100", table);
-                    self.editor = tui_textarea::TextArea::from(vec![sql.clone()]);
-                    self.begin_query_execution();
-                    let _ = self.db_tx.try_send(DbCommand::ExecuteQuery(sql));
+                if let Some(name) = self.explorer_selected_name().map(|s| s.to_string()) {
+                    if self.explorer_db_picker {
+                        self.explorer_activate_mysql_database(&name);
+                    } else {
+                        self.explorer_run_generated_select(&name);
+                    }
                 }
             }
             _ => {}
@@ -342,6 +486,7 @@ impl App {
                 if key.code == KeyCode::Esc && key.modifiers == KeyModifiers::NONE {
                     self.editor_mode = EditorMode::Normal;
                     self.vim_pending = VimPending::None;
+                    self.vim_count_prefix = 0;
                     return;
                 }
                 self.editor.input(key);
@@ -358,34 +503,73 @@ impl App {
         match key.code {
             KeyCode::Esc => {
                 self.vim_pending = VimPending::None;
+                self.vim_count_prefix = 0;
+            }
+            KeyCode::Char(c) if c.is_ascii_digit() && key.modifiers == KeyModifiers::NONE => {
+                self.vim_pending = VimPending::None;
+                if c == '0' && self.vim_count_prefix == 0 {
+                    self.vim_take_motion_count();
+                    self.editor.move_cursor(CursorMove::Head);
+                } else {
+                    let d = (c as u8 - b'0') as u32;
+                    self.vim_count_prefix = self
+                        .vim_count_prefix
+                        .saturating_mul(10)
+                        .saturating_add(d)
+                        .min(999_999);
+                }
+            }
+            KeyCode::Char('^') if key.modifiers == KeyModifiers::NONE => {
+                self.vim_take_motion_count();
+                self.vim_goto_first_nonblank();
+            }
+            KeyCode::Char('6') if key.modifiers == KeyModifiers::SHIFT => {
+                self.vim_take_motion_count();
+                self.vim_goto_first_nonblank();
+            }
+            KeyCode::Char('$') if key.modifiers == KeyModifiers::NONE => {
+                self.vim_pending = VimPending::None;
+                self.vim_take_motion_count();
+                self.editor.move_cursor(CursorMove::End);
+            }
+            KeyCode::Char('4') if key.modifiers == KeyModifiers::SHIFT => {
+                self.vim_pending = VimPending::None;
+                self.vim_take_motion_count();
+                self.editor.move_cursor(CursorMove::End);
             }
             KeyCode::Char('i') if key.modifiers == KeyModifiers::NONE => {
                 self.vim_pending = VimPending::None;
+                self.vim_take_motion_count();
                 self.editor_mode = EditorMode::Insert;
             }
             KeyCode::Char('I') if key.modifiers == KeyModifiers::NONE => {
                 self.vim_pending = VimPending::None;
+                self.vim_take_motion_count();
                 self.editor.move_cursor(CursorMove::Head);
                 self.editor_mode = EditorMode::Insert;
             }
             KeyCode::Char('a') if key.modifiers == KeyModifiers::NONE => {
                 self.vim_pending = VimPending::None;
+                self.vim_take_motion_count();
                 self.editor.move_cursor(CursorMove::Forward);
                 self.editor_mode = EditorMode::Insert;
             }
             KeyCode::Char('A') if key.modifiers == KeyModifiers::NONE => {
                 self.vim_pending = VimPending::None;
+                self.vim_take_motion_count();
                 self.editor.move_cursor(CursorMove::End);
                 self.editor_mode = EditorMode::Insert;
             }
             KeyCode::Char('o') if key.modifiers == KeyModifiers::NONE => {
                 self.vim_pending = VimPending::None;
+                self.vim_take_motion_count();
                 self.editor.move_cursor(CursorMove::End);
                 self.editor.insert_newline();
                 self.editor_mode = EditorMode::Insert;
             }
             KeyCode::Char('O') if key.modifiers == KeyModifiers::NONE => {
                 self.vim_pending = VimPending::None;
+                self.vim_take_motion_count();
                 self.editor.move_cursor(CursorMove::Head);
                 self.editor.insert_newline();
                 self.editor.move_cursor(CursorMove::Up);
@@ -393,73 +577,108 @@ impl App {
             }
             KeyCode::Char('h') | KeyCode::Left if key.modifiers == KeyModifiers::NONE => {
                 self.vim_pending = VimPending::None;
-                self.editor.move_cursor(CursorMove::Back);
+                let n = self.vim_take_motion_count();
+                for _ in 0..n {
+                    self.editor.move_cursor(CursorMove::Back);
+                }
             }
             KeyCode::Char('l') | KeyCode::Right if key.modifiers == KeyModifiers::NONE => {
                 self.vim_pending = VimPending::None;
-                self.editor.move_cursor(CursorMove::Forward);
+                let n = self.vim_take_motion_count();
+                for _ in 0..n {
+                    self.editor.move_cursor(CursorMove::Forward);
+                }
             }
             KeyCode::Char('j') | KeyCode::Down if key.modifiers == KeyModifiers::NONE => {
                 self.vim_pending = VimPending::None;
-                self.editor.move_cursor(CursorMove::Down);
+                let n = self.vim_take_motion_count();
+                for _ in 0..n {
+                    self.editor.move_cursor(CursorMove::Down);
+                }
             }
             KeyCode::Char('k') | KeyCode::Up if key.modifiers == KeyModifiers::NONE => {
                 self.vim_pending = VimPending::None;
-                self.editor.move_cursor(CursorMove::Up);
-            }
-            KeyCode::Char('0') if key.modifiers == KeyModifiers::NONE => {
-                self.vim_pending = VimPending::None;
-                self.editor.move_cursor(CursorMove::Head);
+                let n = self.vim_take_motion_count();
+                for _ in 0..n {
+                    self.editor.move_cursor(CursorMove::Up);
+                }
             }
             KeyCode::Home if key.modifiers == KeyModifiers::NONE => {
                 self.vim_pending = VimPending::None;
+                self.vim_take_motion_count();
                 self.editor.move_cursor(CursorMove::Head);
             }
             KeyCode::End if key.modifiers == KeyModifiers::NONE => {
                 self.vim_pending = VimPending::None;
+                self.vim_take_motion_count();
                 self.editor.move_cursor(CursorMove::End);
             }
             KeyCode::Char('w') if key.modifiers == KeyModifiers::NONE => {
                 self.vim_pending = VimPending::None;
-                self.editor.move_cursor(CursorMove::WordForward);
+                let n = self.vim_take_motion_count();
+                for _ in 0..n {
+                    self.editor.move_cursor(CursorMove::WordForward);
+                }
             }
             KeyCode::Char('b') if key.modifiers == KeyModifiers::NONE => {
                 self.vim_pending = VimPending::None;
-                self.editor.move_cursor(CursorMove::WordBack);
+                let n = self.vim_take_motion_count();
+                for _ in 0..n {
+                    self.editor.move_cursor(CursorMove::WordBack);
+                }
             }
             KeyCode::Char('e') if key.modifiers == KeyModifiers::NONE => {
                 self.vim_pending = VimPending::None;
-                self.editor.move_cursor(CursorMove::WordEnd);
+                let n = self.vim_take_motion_count();
+                for _ in 0..n {
+                    self.editor.move_cursor(CursorMove::WordEnd);
+                }
             }
             KeyCode::Char('{') if key.modifiers == KeyModifiers::NONE => {
                 self.vim_pending = VimPending::None;
-                self.editor.move_cursor(CursorMove::ParagraphBack);
+                let n = self.vim_take_motion_count();
+                for _ in 0..n {
+                    self.editor.move_cursor(CursorMove::ParagraphBack);
+                }
             }
             KeyCode::Char('}') if key.modifiers == KeyModifiers::NONE => {
                 self.vim_pending = VimPending::None;
-                self.editor.move_cursor(CursorMove::ParagraphForward);
+                let n = self.vim_take_motion_count();
+                for _ in 0..n {
+                    self.editor.move_cursor(CursorMove::ParagraphForward);
+                }
             }
             KeyCode::Char('X') if key.modifiers == KeyModifiers::NONE => {
                 self.vim_pending = VimPending::None;
-                let _ = self.editor.delete_char();
+                let n = self.vim_take_motion_count();
+                for _ in 0..n {
+                    let _ = self.editor.delete_char();
+                }
             }
             KeyCode::Char('x') if key.modifiers == KeyModifiers::NONE => {
                 self.vim_pending = VimPending::None;
-                let _ = self.editor.delete_next_char();
+                let n = self.vim_take_motion_count();
+                for _ in 0..n {
+                    let _ = self.editor.delete_next_char();
+                }
             }
             KeyCode::Char('p') if key.modifiers == KeyModifiers::NONE => {
                 self.vim_pending = VimPending::None;
+                self.vim_take_motion_count();
                 let _ = self.editor.paste();
             }
             KeyCode::Char('u') if key.modifiers == KeyModifiers::NONE => {
                 self.vim_pending = VimPending::None;
+                self.vim_take_motion_count();
                 let _ = self.editor.undo();
             }
             KeyCode::Char('r') if key.modifiers == KeyModifiers::CONTROL => {
                 self.vim_pending = VimPending::None;
+                self.vim_take_motion_count();
                 let _ = self.editor.redo();
             }
             KeyCode::Char('g') if key.modifiers == KeyModifiers::NONE => {
+                self.vim_count_prefix = 0;
                 if pending == VimPending::G {
                     self.editor.move_cursor(CursorMove::Top);
                     self.vim_pending = VimPending::None;
@@ -469,9 +688,11 @@ impl App {
             }
             KeyCode::Char('G') if key.modifiers == KeyModifiers::NONE => {
                 self.vim_pending = VimPending::None;
+                self.vim_take_motion_count();
                 self.editor.move_cursor(CursorMove::Bottom);
             }
             KeyCode::Char('d') if key.modifiers == KeyModifiers::NONE => {
+                self.vim_count_prefix = 0;
                 if pending == VimPending::D {
                     self.vim_delete_line();
                     self.vim_pending = VimPending::None;
@@ -481,6 +702,7 @@ impl App {
             }
             _ => {
                 self.vim_pending = VimPending::None;
+                self.vim_count_prefix = 0;
             }
         }
     }
@@ -511,18 +733,22 @@ impl App {
                         let vis = self.explorer_visible_indices();
                         if index < vis.len() {
                             self.selected_table = index;
-                            let table = self.tables[vis[index]].as_str();
-                            let sql = format!("SELECT * FROM {} LIMIT 100", table);
-                            self.editor = tui_textarea::TextArea::from(vec![sql.clone()]);
-                            self.begin_query_execution();
-                            let _ = self.db_tx.try_send(DbCommand::ExecuteQuery(sql));
+                            let i = vis[index];
+                            if let Some(name) = self.explorer_item_name(i).map(|s| s.to_string()) {
+                                if self.explorer_db_picker {
+                                    self.explorer_activate_mysql_database(&name);
+                                } else {
+                                    self.explorer_run_generated_select(&name);
+                                }
+                            }
                         }
                     }
                 } else if in_editor {
                     self.pane = ActivePane::Editor;
                     self.editor_mode = EditorMode::Insert;
                     self.vim_pending = VimPending::None;
-                    self.editor.input(Event::Mouse(mouse));
+                    self.vim_count_prefix = 0;
+                    self.editor_click_set_cursor(col, row);
                 } else if in_results {
                     self.pane = ActivePane::Results;
                 }
@@ -564,8 +790,13 @@ impl App {
     }
 
     fn handle_key_results(&mut self, key: crossterm::event::KeyEvent) {
-        use crossterm::event::KeyCode;
+        use crossterm::event::{KeyCode, KeyModifiers};
         match key.code {
+            KeyCode::Char('y') | KeyCode::Char('c') if key.modifiers == KeyModifiers::NONE => {
+                if self.results_error.is_some() {
+                    self.copy_results_error_to_clipboard();
+                }
+            }
             KeyCode::Down => {
                 if self.result_scroll < self.results_max_scroll() {
                     self.result_scroll += 1;
@@ -590,22 +821,45 @@ impl App {
         self.db_tx.send(DbCommand::LoadSchema).await?;
 
         loop {
+            while let Ok(msg) = self.db_rx.try_recv() {
+                self.handle_db_message(msg);
+            }
+
             terminal.draw(|f| crate::ui::render(f, self))?;
 
-            if event::poll(Duration::from_millis(50))? {
+            if self.should_quit {
+                break;
+            }
+
+            // Blocking only on `event::poll` can starve the tokio worker running `spawn_db_task`,
+            // so DatabasesLoaded / SchemaLoaded never get processed. Await the DB channel too.
+            tokio::select! {
+                biased;
+                msg = self.db_rx.recv() => {
+                    match msg {
+                        Some(m) => {
+                            self.handle_db_message(m);
+                            while let Ok(m2) = self.db_rx.try_recv() {
+                                self.handle_db_message(m2);
+                            }
+                            continue;
+                        }
+                        None => self.should_quit = true,
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+
+            if self.should_quit {
+                break;
+            }
+
+            while event::poll(Duration::ZERO)? {
                 match event::read()? {
                     Event::Key(key) => self.handle_key(key),
                     Event::Mouse(mouse) => self.handle_mouse(mouse),
                     _ => {}
                 }
-            }
-
-            while let Ok(msg) = self.db_rx.try_recv() {
-                self.handle_db_message(msg);
-            }
-
-            if self.should_quit {
-                break;
             }
         }
         Ok(())
@@ -620,7 +874,7 @@ mod tests {
     fn make_app() -> App {
         let (db_tx, _db_rx) = mpsc::channel(32);
         let (_cmd_tx, db_rx) = mpsc::channel(32);
-        App::new("sqlite::memory:".to_string(), db_tx, db_rx)
+        App::new("sqlite::memory:".to_string(), false, db_tx, db_rx)
     }
 
     #[test]
@@ -639,10 +893,13 @@ mod tests {
     #[test]
     fn test_handle_schema_loaded() {
         let mut app = make_app();
-        app.handle_db_message(DbMessage::SchemaLoaded(vec![
-            TableInfo { name: "users".to_string() },
-            TableInfo { name: "orders".to_string() },
-        ]));
+        app.handle_db_message(DbMessage::SchemaLoaded {
+            tables: vec![
+                TableInfo { name: "users".to_string() },
+                TableInfo { name: "orders".to_string() },
+            ],
+            mysql_schema: None,
+        });
         assert_eq!(app.tables, vec!["users", "orders"]);
         assert_eq!(app.status.message, "Ready");
     }

@@ -55,11 +55,12 @@ struct Args {
     _help: Option<bool>,
 }
 
-#[tokio::main]
+// Multiple workers so the UI loop never starves the DB task (schema messages must be delivered).
+#[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
     let args = Args::parse();
 
-    let (url, connection_label) = resolve_connection(&args)?;
+    let (url, connection_label, mysql_url_schema) = resolve_connection(&args)?;
 
     // Register SQLx drivers before any connection attempt
     sqlx::any::install_default_drivers();
@@ -75,9 +76,17 @@ async fn main() -> Result<()> {
     let (cmd_tx, cmd_rx) = mpsc::channel::<db::DbCommand>(32);
     let (msg_tx, msg_rx) = mpsc::channel::<db::DbMessage>(32);
 
-    db::spawn_db_task(pool, db_type, cmd_rx, msg_tx);
+    let mysql_auto_open_db_picker =
+        matches!(db_type, db::DbType::Mysql) && mysql_url_schema.is_none();
 
-    let mut app = app::App::new(connection_label, cmd_tx, msg_rx);
+    db::spawn_db_task(pool, db_type, mysql_url_schema, cmd_rx, msg_tx);
+
+    let mut app = app::App::new(
+        connection_label,
+        mysql_auto_open_db_picker,
+        cmd_tx,
+        msg_rx,
+    );
 
     // Set up terminal
     enable_raw_mode()?;
@@ -99,7 +108,21 @@ async fn main() -> Result<()> {
     result
 }
 
-fn resolve_connection(args: &Args) -> Result<(String, String)> {
+/// Schema segment from a `mysql://` URL path, if any (`mysql://h/` → `None`, `mysql://h/app` → `Some("app")`).
+fn mysql_schema_from_connect_url(url: &str) -> Option<String> {
+    if !url.to_ascii_lowercase().starts_with("mysql") {
+        return None;
+    }
+    let u = url::Url::parse(url).ok()?;
+    let path = u.path().trim_start_matches('/').trim_end_matches('/');
+    if path.is_empty() {
+        None
+    } else {
+        Some(path.to_string())
+    }
+}
+
+fn resolve_connection(args: &Args) -> Result<(String, String, Option<String>)> {
     let flag_mode = args.host.is_some()
         || args.user.is_some()
         || args.password.is_some()
@@ -111,17 +134,19 @@ fn resolve_connection(args: &Args) -> Result<(String, String)> {
             anyhow::bail!("Use either a connection URL or -h/-u/-p/-d flags, not both");
         }
         let label = connection_label(url);
-        return Ok((url.clone(), label));
+        let mysql_schema = mysql_schema_from_connect_url(url);
+        return Ok((url.clone(), label, mysql_schema));
     }
 
     if !flag_mode {
         anyhow::bail!(
             "Missing connection.\n\
-             MySQL (default) with flags — avoids shell interpreting ! in passwords:\n\
-               sqlterm -h HOST -d DATABASE [-u USER] [-p [PASSWORD] | --password-file FILE]\n\
+             MySQL with flags — `-d` optional (lists DBs, defaults to first user database):\n\
+               sqlterm -h HOST [-d DATABASE] [-u USER] [-p [PASSWORD] | --password-file FILE]\n\
              • -p alone reads password from stdin\n\
-             • Or: SQLTERM_PASSWORD='...' sqlterm -h HOST -d DB\n\
+             • Or: SQLTERM_PASSWORD='...' sqlterm -h HOST [-d DB]\n\
              Or pass a full URL:\n\
+               sqlterm mysql://user:pass@host/\n\
                sqlterm postgres://user:pass@localhost/db\n\
                sqlterm sqlite:///path/to/db.sqlite"
         );
@@ -131,16 +156,18 @@ fn resolve_connection(args: &Args) -> Result<(String, String)> {
         .host
         .as_deref()
         .context("With flags, -h/--host is required")?;
-    let database = args
-        .database
-        .as_deref()
-        .context("With flags, -d/--database is required")?;
+    let database = args.database.as_deref().unwrap_or("").trim();
     let user = args.user.as_deref().unwrap_or("root");
     let password = resolve_mysql_password(args)?;
 
     let url = build_mysql_url(host, user, &password, database)?;
     let label = mysql_flag_connection_label(user, host, database);
-    Ok((url, label))
+    let mysql_schema = if database.is_empty() {
+        None
+    } else {
+        Some(database.to_string())
+    };
+    Ok((url, label, mysql_schema))
 }
 
 /// Password for MySQL flag mode: --password-file, then -p / stdin / env.
@@ -208,13 +235,22 @@ fn build_mysql_url(host: &str, user: &str, password: &str, database: &str) -> Re
         u.set_password(Some(password))
             .map_err(|_| anyhow::anyhow!("invalid password (encoding)"))?;
     }
-    let db = database.trim_start_matches('/');
-    u.set_path(&format!("/{db}"));
+    let db = database.trim_start_matches('/').trim_end_matches('/');
+    if db.is_empty() {
+        u.set_path("/");
+    } else {
+        u.set_path(&format!("/{db}"));
+    }
     Ok(u.to_string())
 }
 
 fn mysql_flag_connection_label(user: &str, host: &str, database: &str) -> String {
-    format!("mysql | {user}@{host}/{database}")
+    let db = database.trim();
+    if db.is_empty() {
+        format!("mysql | {user}@{host}")
+    } else {
+        format!("mysql | {user}@{host}/{db}")
+    }
 }
 
 fn connection_label(url: &str) -> String {

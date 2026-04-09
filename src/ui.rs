@@ -3,7 +3,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Cell, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap},
+    widgets::{Block, Borders, Cell, List, ListItem, Paragraph, Row, Table, TableState, Wrap},
     Frame,
 };
 
@@ -19,10 +19,10 @@ pub fn render(f: &mut Frame, app: &mut App) {
     let main_area = root[0];
     let status_area = root[1];
 
-    // Split main area: explorer (25%) + right (75%)
+    // Fixed explorer width + Min(0) remainder (Fill + Flex::Start can collapse oddly in some builds).
     let columns = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(25), Constraint::Percentage(75)])
+        .constraints([Constraint::Length(30), Constraint::Min(0)])
         .split(main_area);
 
     let explorer_area = columns[0];
@@ -53,11 +53,15 @@ fn active_style(is_active: bool) -> Style {
     }
 }
 
-fn render_explorer(f: &mut Frame, area: Rect, app: &App) {
+fn render_explorer(f: &mut Frame, area: Rect, app: &mut App) {
     let is_active = app.pane == ActivePane::Explorer;
     let title = if app.explorer_filter_active {
         let bad = if app.explorer_regex_invalid() { " (invalid regex)" } else { "" };
         format!("Explorer  /{}/{}", app.explorer_regex_input, bad)
+    } else if app.explorer_db_picker {
+        "Explorer  databases  [ → tables".to_string()
+    } else if !app.databases.is_empty() {
+        "Explorer  tables  [ → databases".to_string()
     } else {
         "Explorer  [/ filter]".to_string()
     };
@@ -67,9 +71,12 @@ fn render_explorer(f: &mut Frame, area: Rect, app: &App) {
         .border_style(active_style(is_active));
 
     let vis = app.explorer_visible_indices();
-    let items: Vec<ListItem> = vis
+    let items: Vec<ListItem<'static>> = vis
         .iter()
-        .map(|&i| ListItem::new(app.tables[i].as_str()))
+        .filter_map(|&i| {
+            app.explorer_item_name(i)
+                .map(|s| ListItem::new(s.to_string()))
+        })
         .collect();
 
     let list = List::new(items)
@@ -77,15 +84,21 @@ fn render_explorer(f: &mut Frame, area: Rect, app: &App) {
         .highlight_symbol("▶ ")
         .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
 
-    let mut state = ListState::default();
-    if !vis.is_empty() {
-        state.select(Some(app.selected_table));
+    if vis.is_empty() {
+        app.explorer_list_state.select(None);
+    } else {
+        let sel = app.selected_table.min(vis.len().saturating_sub(1));
+        app.explorer_list_state.select(Some(sel));
     }
 
-    f.render_stateful_widget(list, area, &mut state);
+    f.render_stateful_widget(
+        list,
+        area,
+        &mut app.explorer_list_state,
+    );
 }
 
-fn render_editor(f: &mut Frame, area: Rect, app: &App) {
+fn render_editor(f: &mut Frame, area: Rect, app: &mut App) {
     let is_active = app.pane == ActivePane::Editor;
     let mode = match app.editor_mode {
         EditorMode::Normal => "NORMAL",
@@ -94,20 +107,20 @@ fn render_editor(f: &mut Frame, area: Rect, app: &App) {
     let block = Block::default()
         .borders(Borders::ALL)
         .title(format!(
-            "Editor  [{}]  hjkl move  i insert  Esc normal  Ctrl+Enter run",
+            "Editor  [{}]  ^/$ line  11h repeat  click=place cursor  Ctrl+Enter run",
             mode
         ))
         .border_style(active_style(is_active));
 
-    let mut textarea = app.editor.clone();
-    textarea.set_block(block);
-    textarea.set_cursor_line_style(Style::default());
+    app.editor.set_block(block);
+    app.editor.set_cursor_line_style(Style::default());
     if is_active {
-        textarea.set_cursor_style(Style::default().add_modifier(Modifier::REVERSED));
+        app.editor
+            .set_cursor_style(Style::default().add_modifier(Modifier::REVERSED));
     } else {
-        textarea.set_cursor_style(Style::default());
+        app.editor.set_cursor_style(Style::default());
     }
-    f.render_widget(&textarea, area);
+    f.render_widget(&app.editor, area);
 }
 
 /// Pad or truncate to `w` Unicode scalar count (good enough for SQL cell text).
@@ -167,7 +180,7 @@ fn render_results(f: &mut Frame, area: Rect, app: &App) {
     if let Some(err) = app.results_error.as_deref() {
         let block = Block::default()
             .borders(Borders::ALL)
-            .title("Results — Error (↑↓ scroll)")
+            .title("Results — Error (↑↓ scroll, y copy)")
             .border_style(active_style(is_active));
         let scroll_y = app.result_scroll.min(u16::MAX as usize) as u16;
         let p = Paragraph::new(err)
