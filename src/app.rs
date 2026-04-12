@@ -77,6 +77,8 @@ pub struct App {
     pub editor: TextArea<'static>,
     pub columns: Vec<String>,
     pub rows: Vec<Vec<String>>,
+    /// First visible column index in the Results table (horizontal scroll).
+    pub result_col_scroll: usize,
     pub result_scroll: usize,
     pub status: StatusLine,
     pub executing: bool,
@@ -119,6 +121,7 @@ impl App {
             editor: TextArea::default(),
             columns: vec![],
             rows: vec![],
+            result_col_scroll: 0,
             result_scroll: 0,
             status: StatusLine {
                 connection,
@@ -219,7 +222,9 @@ impl App {
         } else if self.rows.is_empty() {
             0
         } else {
-            self.rows.len().saturating_sub(1).max(0)
+            let inner_h = self.results_area.height.saturating_sub(2) as usize;
+            let visible_rows = inner_h.saturating_sub(2).max(1);
+            self.rows.len().saturating_sub(visible_rows).max(0)
         }
     }
 
@@ -332,6 +337,7 @@ impl App {
                 let count = rows.len();
                 self.columns = columns;
                 self.rows = rows;
+                self.result_col_scroll = 0;
                 self.result_scroll = 0;
                 self.executing = false;
                 self.results_error = None;
@@ -343,6 +349,7 @@ impl App {
                 self.executing = false;
                 self.columns.clear();
                 self.rows.clear();
+                self.result_col_scroll = 0;
                 self.result_scroll = 0;
                 self.results_error = Some(e);
                 self.status.timing_ms = None;
@@ -353,6 +360,7 @@ impl App {
                 self.executing = false;
                 self.columns.clear();
                 self.rows.clear();
+                self.result_col_scroll = 0;
                 self.result_scroll = 0;
                 self.results_error = Some(e);
                 self.status.timing_ms = None;
@@ -780,6 +788,16 @@ impl App {
                     }
                 }
             }
+            MouseEventKind::ScrollLeft => {
+                if in_results && self.results_error.is_none() {
+                    crate::ui::results_column_scroll_left(self);
+                }
+            }
+            MouseEventKind::ScrollRight => {
+                if in_results && self.results_error.is_none() {
+                    crate::ui::results_column_scroll_right(self);
+                }
+            }
             _ => {}
         }
     }
@@ -805,6 +823,16 @@ impl App {
             KeyCode::Up => {
                 if self.result_scroll > 0 {
                     self.result_scroll -= 1;
+                }
+            }
+            KeyCode::Left => {
+                if self.results_error.is_none() {
+                    crate::ui::results_column_scroll_left(self);
+                }
+            }
+            KeyCode::Right => {
+                if self.results_error.is_none() {
+                    crate::ui::results_column_scroll_right(self);
                 }
             }
             _ => {}
